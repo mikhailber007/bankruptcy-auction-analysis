@@ -1,13 +1,23 @@
-"""Подготовка входных таблиц и сверка границ наблюдений для v2.0.0."""
+"""Подготовка входных таблиц и сверка границ наблюдений."""
+
 import csv
 import json
 from pathlib import Path
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent
-FILES = ('cards.csv', 'Графики цен.json', 'Проверка должников.csv', 'Сделки.csv', 'Статьи расходов.csv', 'Четыре лота одного должника.csv')
+FILES = (
+    "cards.csv",
+    "Графики цен.json",
+    "Проверка должников.csv",
+    "Сделки.csv",
+    "Статьи расходов.csv",
+    "Четыре лота одного должника.csv",
+)
+
 
 def prepare():
+    """Извлечь только входные таблицы исследования и проверить их размер."""
     folder = ROOT / "inputs"
     folder.mkdir(exist_ok=True)
     with ZipFile(ROOT / "inputs.zip") as archive:
@@ -20,6 +30,7 @@ def prepare():
     assert len(schedules) == 233
     assert sum(len(v["schedule"]) for v in schedules.values()) == 2319
     print("Проверены 7 772 номера лотов и 2 319 ценовых периодов.")
+
 
 if __name__ == "__main__":
     prepare()
