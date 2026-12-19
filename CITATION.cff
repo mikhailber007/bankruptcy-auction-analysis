@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "При использовании данных и кода укажите авторов и версию расчётов."
+title: "Расчеты на Python к статье «Оценка цен продажи активов по данным электронных торгов для расчета ликвидационной стоимости бизнеса»"
+authors:
+  - family-names: "Сахновская"
+    given-names: "Ольга Евгеньевна"
+  - family-names: "Бережных"
+    given-names: "Михаил Алексеевич"
+  - family-names: "Черевко"
+    given-names: "Валерий Евгеньевич"
+version: "2.0.0"
+date-released: "2026-12-19"
+repository-code: "https://github.com/mikhailber007/bankruptcy-auction-analysis"
+url: "https://github.com/mikhailber007/bankruptcy-auction-analysis/tree/v2.0.0"

@@ -1,265 +1,170 @@
-# -*- coding: utf-8 -*-
-"""Модели скидки и вероятности продажи по базе объектов-аналогов (data/base.csv).
-Запуск: python3.11 -I models.py <папка работы> [повторов=3]  -> data/models.json, data/oof_cls.csv, data/oof_reg.csv, data/oof_reg_pp.csv
-Сравниваются: B0 – медиана (доля продаж) по виду имущества и этапу («справочный» подход);
-kNN – ближайшие аналоги того же этапа; RF – случайный лес; GB – градиентный бустинг.
-Проверка: GroupKFold по процедурам торгов (лоты одной процедуры не попадают одновременно в обучение и проверку),
-5 блоков, несколько повторов с разным перемешиванием процедур.
-"""
-import sys, json, collections
-import numpy as np, pandas as pd
+"""Отбор публичных предложений и проверка двух моделей по процедурам."""
+import os
+for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS'):
+    os.environ[name]='1'
+import csv, json
+from pathlib import Path
+from datetime import datetime
+from collections import Counter
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor
 from sklearn.model_selection import GroupKFold
-from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, HistGradientBoostingRegressor, HistGradientBoostingClassifier
-from sklearn.metrics import roc_auc_score, brier_score_loss, log_loss
-from sklearn.inspection import permutation_importance
 
-W = sys.argv[1]
-REP = int(sys.argv[2]) if len(sys.argv) > 2 else 3
-SEED = 20261129
-df = pd.read_csv(W + '/data/base.csv', dtype={'proc': str})
-df['d_pub'] = pd.to_datetime(df['d_pub'], errors='coerce')
-t0 = pd.Timestamp('2025-01-01')
-df['month'] = ((df['d_pub'] - t0).dt.days / 30.44).round(1)
-property_group = df['group'].isin(['Земельные участки', 'Жилая недвижимость', 'Нежилая недвижимость'])
-vehicle_or_equipment = df['group'].isin(['Автомобили', 'Транспорт и спецтехника', 'Оборудование'])
-publication_year = df['d_pub'].dt.year
-df['log_area'] = np.log10(df['area'].where(property_group & df['area'].gt(0)))
-valid_year = vehicle_or_equipment & df['year'].gt(1950) & df['year'].le(publication_year)
-df['age'] = (publication_year - df['year']).where(valid_year)
-
-CUTOFF = pd.Timestamp('2026-05-01')
-end_date = pd.to_datetime(df['d_end'], errors='coerce')
-contract_date = pd.to_datetime(df['d_contract'], errors='coerce')
-known_price = df['price_source'].fillna('').ne('contract') | contract_date.lt(CUTOFF)
-early = df['d_pub'].lt(CUTOFF) & end_date.lt(CUTOFF) & known_price
-early_size = df.loc[early].groupby('proc')['id'].transform('size')
-df['w_early'] = np.nan
-df.loc[early, 'w_early'] = (df.loc[early, 'sw'] / early_size).round(6)
-
-df['log_descr'] = np.log10(df['descr_len'].clip(lower=1))
-CAT = ['stage', 'group', 'debtor', 'reg2']
-NUM = ['logV', 'pledge', 'share', 'log_area', 'age', 'log_descr', 'month', 'pp_floor', 'pp_nint', 'pp_days']
-for c in CAT:
-    df[c] = df[c].astype(str)
-
-def category_levels(task):
-    # Допустимые значения задаются классификатором и схемой сбора.
-    # Они не зависят от того, какие процедуры попали в проверочную часть.
-    return {
-        'stage': ['ПП'] if task == 'reg_pp' else sorted(['Первые', 'Повторные', 'ПП']),
-        'group': sorted(pd.read_csv(W + '/class_map.csv')['group'].unique()),
-        'debtor': sorted(['гражданин', 'организация', 'н/д']),
-        'reg2': sorted(['Москва и область', 'Санкт-Петербург и область', 'Другие регионы', 'н/д']),
-    }
-
-
-def design(d, cats):
-    X = d[NUM].copy()
-    for c in CAT:
-        for v in cats[c]:
-            X[f'{c}={v}'] = (d[c] == v).astype(float)
-    return X
-
-def wmed(x, w, q=0.5):
-    o = np.argsort(x); x, w = np.asarray(x)[o], np.asarray(w)[o]
-    c = np.cumsum(w) - 0.5 * w; c /= w.sum()
-    return float(np.interp(q, c, x))
-
-def knn_pred(tr, te, y, cls=False, k=15, per_proc=2):
-    """Ближайшие аналоги того же этапа; расстояние по виду имущества, цене, графику публичного предложения, региону,
-    должнику, признакам залога и доли, дате; не более per_proc лотов одной процедуры. Возвращает прогноз и 10%/90% квантили."""
-    out = np.full(len(te), np.nan); lo = np.full(len(te), np.nan); hi = np.full(len(te), np.nan)
-    def feats(d, reference_month):
-        return np.column_stack([d['logV'].values, d['month'].fillna(reference_month).values / 12,
-                                d['pledge'].values * 0.5, d['share'].values * 0.5, d['pp_floor'].fillna(1.0).values * 3])
-    for st in te['stage'].unique():
-        a = tr[tr['stage'] == st]; b_idx = np.where(te['stage'].values == st)[0]
-        if len(a) == 0:
-            continue
-        reference_month = a['month'].median()
-        A = feats(a, reference_month); B = feats(te.iloc[b_idx], reference_month); ya = y.loc[a.index].values; pa = a['proc'].values
-        ga, gb = a['group'].values, te['group'].values[b_idx]
-        ra, rb = a['reg2'].values, te['reg2'].values[b_idx]
-        da, db = a['debtor'].values, te['debtor'].values[b_idx]
-        for j, bi in enumerate(b_idx):
-            dist = np.sqrt(((A - B[j]) ** 2).sum(1)) + 3.0 * (ga != gb[j]) + 0.5 * (ra != rb[j]) + 0.5 * (da != db[j])
-            nn, cnt = [], collections.Counter()
-            for i in np.argsort(dist):
-                if cnt[pa[i]] < per_proc:
-                    nn.append(i); cnt[pa[i]] += 1
-                    if len(nn) == k:
-                        break
-            v = ya[nn]
-            out[bi] = v.mean() if cls else np.median(v)
-            lo[bi], hi[bi] = np.percentile(v, 10), np.percentile(v, 90)
-    return out, lo, hi
-
-def b0_pred(tr, te, y, cls=False):
-    """Справочный подход: средняя доля продаж / медиана k по виду имущества и этапу с весами по процедурам."""
-    g = pd.DataFrame({'stage': tr['stage'].values, 'group': tr['group'].values, 'y': y.loc[tr.index].values, 'w': tr['w'].values})
-    f = (lambda d: float(np.average(d['y'], weights=d['w']))) if cls else (lambda d: wmed(d['y'].values, d['w'].values))
-    m2 = {k: f(v) for k, v in g.groupby(['stage', 'group'])}; n2 = g.groupby(['stage', 'group']).size().to_dict()
-    m1 = {k: f(v) for k, v in g.groupby('stage')}
-    res = []
-    for s, gr in zip(te['stage'], te['group']):
-        res.append(m2[(s, gr)] if n2.get((s, gr), 0) >= 5 else m1.get(s, f(g)))
-    return np.array(res)
-
-def reg_metrics(y, p, w):
-    e = np.abs(p - y); w = w / w.sum()
-    ym = np.sum(w * y)
-    return dict(MAE=float(np.sum(w * e)), MedAE=wmed(e, w), RMSE=float(np.sqrt(np.sum(w * e ** 2))),
-                R2=float(1 - np.sum(w * e ** 2) / np.sum(w * (y - ym) ** 2)), within10=float(np.sum(w * (e <= 0.10))))
-
-def cls_metrics(y, p, w):
-    p = np.clip(p, 1e-4, 1 - 1e-4)
-    return dict(AUC=float(roc_auc_score(y, p, sample_weight=w)), Brier=float(brier_score_loss(y, p, sample_weight=w)),
-                LogLoss=float(log_loss(y, p, sample_weight=w)))
-
-def fit_predict(m, tr, te, y, X, Xg, wts, task, seed):
-    """Прогноз способа m для отложенной части te по обучающей tr (индексы d)."""
-    if m == 'B0':
-        return b0_pred(tr, te, y, task == 'cls')
-    if m == 'kNN':
-        return knn_pred(tr, te, y, task == 'cls')[0]
-    tri, tei = tr.index.values, te.index.values
-    if m == 'RF':
-        if task == 'cls':
-            rf = RandomForestClassifier(n_estimators=400, min_samples_leaf=5, max_features=0.5, random_state=seed, n_jobs=4)
-            return rf.fit(X.loc[tri].fillna(-1), y.loc[tri], sample_weight=wts[tri]).predict_proba(X.loc[tei].fillna(-1))[:, 1]
-        rf = RandomForestRegressor(n_estimators=400, min_samples_leaf=5, max_features=0.5, random_state=seed, n_jobs=4)
-        return rf.fit(X.loc[tri].fillna(-1), y.loc[tri], sample_weight=wts[tri]).predict(X.loc[tei].fillna(-1))
-    if task == 'cls':
-        gb = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, min_samples_leaf=20, l2_regularization=1.0,
-                                            categorical_features='from_dtype', random_state=seed)
-        return gb.fit(Xg.loc[tri], y.loc[tri], sample_weight=wts[tri]).predict_proba(Xg.loc[tei])[:, 1]
-    gb = HistGradientBoostingRegressor(loss='quantile', quantile=0.5, max_iter=300, learning_rate=0.05, min_samples_leaf=20,
-                                       l2_regularization=1.0, categorical_features='from_dtype', random_state=seed)
-    return gb.fit(Xg.loc[tri], y.loc[tri], sample_weight=wts[tri]).predict(Xg.loc[tei])
-
-def run(task):
-    d = df if task == 'cls' else (df[(df['sold'] == 1) & (df['stage'] == 'ПП')] if task == 'reg_pp' else df[df['sold'] == 1])
-    d = d.reset_index(drop=True)
-    y = d['sold'].astype(int) if task == 'cls' else d['k'].astype(float)
-    cats = category_levels(task)
-    for column in CAT:
-        unknown = set(d[column]) - set(cats[column])
-        if unknown:
-            raise ValueError(f'Некодированные категории {column}: {unknown}')
-    X = design(d, cats)
-    Xg = d[CAT + NUM].copy()
-    for c in CAT:
-        Xg[c] = pd.Categorical(Xg[c], categories=cats[c])
-    wts = d['w'].values
-    res = collections.defaultdict(list)
-    oof_all = {}
-    predictions = []
-    procs = d['proc'].values
-    for rep in range(REP):
-        rng = np.random.RandomState(SEED + rep)
-        uniq = np.unique(procs); perm = dict(zip(uniq, rng.permutation(len(uniq))))
-        groups = np.array([perm[p] for p in procs])
-        oof = {m: np.full(len(d), np.nan) for m in ('B0', 'kNN', 'RF', 'GB')}
-        oof.update({'GB_q10': np.full(len(d), np.nan), 'GB_q90': np.full(len(d), np.nan),
-                    'kNN_q10': np.full(len(d), np.nan), 'kNN_q90': np.full(len(d), np.nan)})
-        test_fold = np.zeros(len(d), dtype=int)
-        folds = GroupKFold(n_splits=5).split(X, y, groups)
-        for fold, (tr_i, te_i) in enumerate(folds, start=1):
-            assert set(procs[tr_i]).isdisjoint(procs[te_i])
-            test_fold[te_i] = fold
-            tr, te = d.iloc[tr_i], d.iloc[te_i]
-            oof['B0'][te_i] = b0_pred(tr, te, y, task == 'cls')
-            oof['kNN'][te_i], oof['kNN_q10'][te_i], oof['kNN_q90'][te_i] = knn_pred(tr, te, y, task == 'cls')
-            if task == 'cls':
-                rf = RandomForestClassifier(n_estimators=400, min_samples_leaf=5, max_features=0.5, random_state=SEED + rep, n_jobs=4)
-                rf.fit(X.iloc[tr_i].fillna(-1), y.iloc[tr_i], sample_weight=wts[tr_i])
-                oof['RF'][te_i] = rf.predict_proba(X.iloc[te_i].fillna(-1))[:, 1]
-                gb = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, min_samples_leaf=20, l2_regularization=1.0,
-                                                    categorical_features='from_dtype', random_state=SEED + rep)
-                gb.fit(Xg.iloc[tr_i], y.iloc[tr_i], sample_weight=wts[tr_i])
-                oof['GB'][te_i] = gb.predict_proba(Xg.iloc[te_i])[:, 1]
-            else:
-                rf = RandomForestRegressor(n_estimators=400, min_samples_leaf=5, max_features=0.5, random_state=SEED + rep, n_jobs=4)
-                rf.fit(X.iloc[tr_i].fillna(-1), y.iloc[tr_i], sample_weight=wts[tr_i])
-                oof['RF'][te_i] = rf.predict(X.iloc[te_i].fillna(-1))
-                for nm, q in (('GB', 0.5), ('GB_q10', 0.1), ('GB_q90', 0.9)):
-                    gb = HistGradientBoostingRegressor(loss='quantile', quantile=q, max_iter=300, learning_rate=0.05, min_samples_leaf=20,
-                                                       l2_regularization=1.0, categorical_features='from_dtype', random_state=SEED + rep)
-                    gb.fit(Xg.iloc[tr_i], y.iloc[tr_i], sample_weight=wts[tr_i])
-                    oof[nm][te_i] = gb.predict(Xg.iloc[te_i])
-        for m in ('B0', 'kNN', 'RF', 'GB'):
-            ok = ~np.isnan(oof[m])
-            met = cls_metrics(y.values[ok], oof[m][ok], wts[ok]) if task == 'cls' else reg_metrics(y.values[ok], oof[m][ok], wts[ok])
-            for kk, vv in met.items():
-                res[f'{m}.{kk}'].append(vv)
-        if task != 'cls':
-            ww = wts / wts.sum()
-            for m in ('GB', 'kNN'):
-                inside = (y.values >= oof[m + '_q10']) & (y.values <= oof[m + '_q90'])
-                res[m + '.cover80'].append(float(np.sum(ww * inside)))
-                res[m + '.width80'].append(wmed(oof[m + '_q90'] - oof[m + '_q10'], wts))
-        assert np.all(test_fold > 0)
-        frame = d[['id', 'proc', 'stage', 'group', 'V', 'w']].copy()
-        frame['repeat'] = rep + 1
-        frame['test_fold'] = test_fold
-        frame['y'] = y.values
-        for model, values in oof.items():
-            if task != 'cls' or model in ('B0', 'kNN', 'RF', 'GB'):
-                frame[model] = values
-        predictions.append(frame)
-        if rep == 0:
-            oof_all = oof
-    summary = {k: dict(mean=float(np.mean(v)), sd=float(np.std(v))) for k, v in res.items()}
-    # точность внутри этапов (повтор 1)
-    if task == 'cls':
-        summary['auc_stage'] = {}
-        for m in ('B0', 'kNN', 'RF', 'GB'):
-            summary['auc_stage'][m] = {}
-            for st in ('Первые', 'Повторные', 'ПП'):
-                msk = (d['stage'] == st).values & ~np.isnan(oof_all[m])
-                if len(set(y.values[msk])) == 2:
-                    summary['auc_stage'][m][st] = float(roc_auc_score(y.values[msk], oof_all[m][msk], sample_weight=wts[msk]))
-    # Проверка по более поздним публикациям. Для обучения ограничиваем также дату завершения
-    # и дату заключения договора, если он служил источником цены.
-    tr = d[d['w_early'].notna()].copy()
-    tr['w'] = tr['w_early']
-    te = d[d['d_pub'].ge(CUTOFF)]
-    training_weights = d['w_early'].to_numpy()
-    assert set(tr['proc']).isdisjoint(te['proc'])
-    summary['time'] = {'n_train': int(len(tr)), 'n_test': int(len(te))}
-    for m in ('B0', 'kNN', 'RF', 'GB'):
-        pr = np.asarray(fit_predict(m, tr, te, y, X, Xg, training_weights, task, SEED), dtype=float)
-        ok = ~np.isnan(pr); yy = y.loc[te.index].values[ok]; ww = wts[te.index.values][ok]
-        summary['time'][m] = cls_metrics(yy, pr[ok], ww) if task == 'cls' else reg_metrics(yy, pr[ok], ww)
-    # важность признаков: перестановочная, на отложенных процедурах, по модели GB
-    gkf = GroupKFold(n_splits=5)
-    imps = collections.defaultdict(list)
-    for tr_i, te_i in gkf.split(X, y, d['proc'].values):
-        if task == 'cls':
-            gb = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, min_samples_leaf=20, l2_regularization=1.0,
-                                                categorical_features='from_dtype', random_state=SEED)
-            scoring = 'roc_auc'
-        else:
-            gb = HistGradientBoostingRegressor(loss='quantile', quantile=0.5, max_iter=300, learning_rate=0.05, min_samples_leaf=20,
-                                               l2_regularization=1.0, categorical_features='from_dtype', random_state=SEED)
-            scoring = 'neg_mean_absolute_error'
-        gb.fit(Xg.iloc[tr_i], y.iloc[tr_i], sample_weight=wts[tr_i])
-        pi = permutation_importance(gb, Xg.iloc[te_i], y.iloc[te_i], scoring=scoring, n_repeats=10, random_state=SEED, sample_weight=wts[te_i])
-        for c, v in zip(Xg.columns, pi.importances_mean):
-            imps[c].append(float(v))
-    summary['importance'] = {c: float(np.mean(v)) for c, v in sorted(imps.items(), key=lambda kv: -np.mean(kv[1]))}
-    summary['n'] = int(len(d)); summary['procs'] = int(d['proc'].nunique())
-    return summary, pd.concat(predictions, ignore_index=True)
-
-if __name__ == '__main__':
-    out = {}
-    for task in ('cls', 'reg', 'reg_pp'):
-        s, o = run(task)
-        out[task] = s
-        o.to_csv(W + f'/data/oof_{task}.csv', index=False)
-        print('==', task, 'n', s['n'], 'процедур', s['procs'])
-        for k, v in s.items():
-            if isinstance(v, dict) and 'mean' in v:
-                print(f'  {k:14s} {v["mean"]:.4f} ± {v["sd"]:.4f}')
-        print('  важность', {k: round(v, 4) for k, v in list(s['importance'].items())[:8]})
-    json.dump(out, open(W + '/data/models.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+here=Path(__file__).resolve().parent
+source=here/'inputs'
+save=here/'results'
+save.mkdir(exist_ok=True,parents=True)
+def read(f):
+    with f.open(encoding='utf-8-sig',newline='') as s:return list(csv.DictReader(s))
+def when(date):
+    return datetime.strptime(date[:10],'%d.%m.%Y').date().isoformat() if date else ''
+def load():
+    classes={r['first_label']:r['group'] for r in read(here/'class_map.csv')}
+    records=read(source/'cards.csv')
+    assert len({r['id'] for r in records})==len(records)==7772
+    kept=[];checks=Counter()
+    for a in records:
+        if a['status'] in ('нет','ошибка'):continue
+        checks['cards']+=1
+        pub=when(a['date_pub'])
+        if a['status'] not in ('Окончен','Не состоялся') or not pub or pub>'2026-09-30':continue
+        checks['results']+=1
+        lid=int(a['id'])
+        if lid<1164000 and (lid-1150000)%4:checks['off_grid']+=1;continue
+        if a['kind'] not in ['ПП','аукцион']:checks['other_form']+=1;continue
+        if a['kind']=='ПП' and a['repeated']=='Да':checks['relisting']+=1;continue
+        if a['kind']!='ПП':checks['auction']+=1;continue
+        checks['public']+=1
+        c=float(a['price_contract'] or 0)
+        result=int(c>0 or (a['status']=='Окончен' and float(a['price_sale'] or 0)>0))
+        lab=a['efrsb_class'].split(' | ')[0].strip()
+        g=classes[lab]; start=float(a['start']);assert start>0
+        yr=int(a['year_made'] or 0)
+        age=int(pub[:4])-yr if g in ('Автомобили','Транспорт и спецтехника','Оборудование') and 1950<yr<=int(pub[:4]) else -1
+        area=float(a['area_m2'] or 0)
+        size=np.log10(area) if g in ('Земельные участки','Нежилая недвижимость','Жилая недвижимость') and area>0 else -1
+        kept.append(dict(id=lid,proc=int(a['proc']),group=g,start=start,ratio=c/start if c else np.nan,price=c or np.nan,
+          observed=result,published=pub,finish=when(a['date_end']),signed=when(a['date_contract']),floor=float(a['pp_floor'] or -1),
+          periods=int(a['pp_nint'] or -1),age=age,log_area=size,pledge=int(a['pledge'] or 0),share=int(a['share'] or 0),
+          multi=int(' | ' in a['efrsb_class']),sampling=2 if lid<1164000 else 1))
+    df=pd.DataFrame(kept).sort_values(['proc','id']).reset_index(drop=True)
+    df['log_start']=np.log10(df.start)
+    assert len(df)==653 and df.price.notna().sum()==233
+    assert (df.loc[df.price.notna(),'signed']!='').all()
+    return df,dict(checks)
+def wts(d):
+    return d.sampling/d.groupby('proc')['sampling'].transform('size')
+def mid(d,key):
+    # взвешенная медиана: первое значение, при котором набрано не менее половины веса.
+    a=d.sort_values([key,'id'])
+    return float(a[key].iloc[np.searchsorted(a.weight.cumsum().values,a.weight.sum()*.5-1e-10)])
+def bygroup(train,test,cls):
+    def value(g):return float(np.average(g.observed,weights=g.weight)) if cls else mid(g,'ratio')
+    v={key:value(g) for key,g in train.groupby('group') if len(g)>=5}
+    return test.group.map(v).fillna(value(train)).to_numpy()
+def fit(train,test,rep,cls):
+    train=train.copy();train['weight']=wts(train)
+    base=bygroup(train,test,cls)
+    cols=['log_start','floor','periods','age','log_area','pledge','share']
+    def features(a):
+        return np.column_stack([a[cols].to_numpy(),*[a.group.eq(v).to_numpy() for v in sorted(df.group.unique())]])
+    typ=RandomForestClassifier if cls else RandomForestRegressor
+    forest=typ(n_estimators=400,max_features=.5,min_samples_leaf=5,n_jobs=4,random_state=20261129+rep)
+    forest.fit(features(train),train.observed if cls else train.ratio,sample_weight=train.weight)
+    pred=forest.predict_proba(features(test))[:,1] if cls else forest.predict(features(test))
+    return pd.DataFrame({'id':test.id,'proc':test.proc,'rep':rep+1,'baseline':base,'forest':pred})
+def run():
+    jobs=[[],[]]
+    for rep in range(3):
+        gen=np.random.RandomState(20261129+rep)
+        perm=dict(zip(sorted(df.proc.unique()),gen.permutation(df.proc.nunique())))
+        for fold,(a,b) in enumerate(GroupKFold(n_splits=5).split(df,groups=df.proc.map(perm)),1):
+            assert set(df.iloc[a].proc).isdisjoint(df.iloc[b].proc)
+            for task in (0,1):
+                tr,te=df.iloc[a],df.iloc[b]
+                if task==1:tr,te=tr.dropna(subset=['price']),te.dropna(subset=['price'])
+                x=fit(tr,te,rep,task==0);x['fold']=fold;jobs[task].append(x)
+    return [pd.concat(t,ignore_index=True).sort_values(['id','rep']).reset_index(drop=True) for t in jobs]
+def evaluate(t):
+    t=t.copy()
+    uniq=t.drop_duplicates('id').copy();assert len(t)%len(uniq)==0
+    uniq['weight']=wts(uniq);t['w']=t.id.map(uniq.set_index('id').weight)
+    out={'n':len(uniq),'proc':uniq.proc.nunique()}
+    for key in ['baseline','forest','bounded','forest_floor']:
+        if key not in t:continue
+        hourly=(t[key]-t.ratio).abs()
+        money=(t[key]*t.start-t.price).abs()
+        out[key]=dict(pp=np.average(hourly*100,weights=t.w),rub=np.average(money,weights=t.w),
+                  rub_equal=money.mean(),pp_equal=hourly.mean()*100,median_rub=money.groupby(t.id).mean().median(),
+                  hit10=np.average(hourly<=.10,weights=t.w)*100,below=int((t[key]<t.floor-0.00001).sum()),bias=np.average(t[key]*t.start-t.price,weights=t.w))
+    return out
+def guard(t):
+    t=t.copy()
+    t['bounded']=np.maximum(t.baseline,t.floor)
+    t['forest_floor']=np.maximum(t.forest,t.floor)
+    return t
+def boot(t,metric):
+    z=t.copy();z['weight']=wts(z)
+    z['diff']=(abs(z.baseline-z.ratio)-abs(z.forest-z.ratio))*z.weight
+    z['diff']*=z.start if metric=='rub' else 100.
+    by=z.groupby('proc')[['diff','weight']].sum().values
+    rng=np.random.default_rng(182026)
+    ix=rng.integers(len(by),size=(10000,len(by)))
+    v=by[ix].sum(axis=1)
+    return np.quantile(v[:,0]/v[:,1],[.025,.975]).tolist()
+def summarize():
+    cls,reg=run()
+    assert cls.id.nunique()==653 and reg.id.nunique()==233
+    for fr in (cls,reg):assert fr.groupby('id').size().eq(3).all()
+    cls.to_csv(save/'Прогнозы исхода.csv',index=False)
+    reg.to_csv(save/'Прогнозы цены.csv',index=False)
+    c=cls.groupby('id')[['baseline','forest']].mean().join(df.set_index('id'))
+    c['weight']=wts(c)
+    bands=[]
+    for a,b in [(0,.4),(.4,.6),(.6,.8),(.8,1.01)]:
+        sub=c[(c.forest>=a)&(c.forest<b)]
+        bands.append([len(sub),int(sub.observed.sum()),sub.forest.mean()*100,sub.observed.mean()*100])
+    brier={name:np.average((c[name]-c.observed)**2,weights=c.weight) for name in ['baseline','forest']}
+    contracts=df.dropna(subset=['price']).copy();contracts['weight']=wts(contracts)
+    t=guard(reg.merge(contracts,on=['id','proc']))
+    tg=reg.groupby('id')[['baseline','forest']].mean().join(contracts.set_index('id')).reset_index()
+    tg=guard(tg)
+    for name in ('baseline','forest','bounded','forest_floor'):
+        tg[name+'_rub']=tg.start*tg[name]
+        for col,func in [('pp',lambda x:(x[name]-x.ratio).abs()*100),('rub',lambda x:(x[name]*x.start-x.price).abs())]:
+            tg[name+'_err_'+col]=tg.id.map(func(t).groupby(t.id).mean())
+    tg.to_csv(save/'Лоты с ценой договора.csv',index=False)
+    c.to_csv(save/'Все лоты этапа.csv')
+    res={'selection':counts,'size':len(df),'procs':df.proc.nunique(),'priced_procs':contracts.proc.nunique(),
+         'observed':int(df.observed.sum()),'n_floor':int((df.floor>=0).sum()),'mixed':int(df.multi.sum()),'bands':bands,'brier':brier}
+    res['groups']=[]
+    for name,group in [('Все',df),*list(df.groupby('group'))]:
+        g=group.dropna(subset=['price'])
+        res['groups'].append([name,len(group),int(group.observed.sum()),100*group.observed.mean(),len(g),g.proc.nunique(),
+                              g.ratio.median()*100,group.proc.nunique()])
+    table={'all':t,'three':t[t.group.isin(['Автомобили','Земельные участки','Нежилая недвижимость'])],
+       'no_claims':t[t.group!='Права требования'],'no_goods':t[t.group!='Товары и запасы'],'one':t[t.multi==0]}
+    res['metrics']={k:evaluate(v) for k,v in table.items()}
+    res['ci']={k:boot(t,k) for k in ['pp','rub']}
+    top=tg.sort_values('start',ascending=False)
+    res['top']=[int(a) for a in top.id[:10]]
+    res['contribution']={n:sum((top.weight*top[n+'_err_rub']).iloc[:3])/sum(top.weight*top[n+'_err_rub'])*100 for n in ('baseline','forest')}
+    res['exclude']=[]
+    for n in (0,1,3,5,10):
+        sub=evaluate(t[~t.id.isin(top.id[:n])])
+        res['exclude'].append([n,sub['n'],sub['baseline']['pp'],sub['forest']['pp'],sub['baseline']['rub'],sub['forest']['rub']])
+    cutoff='2026-05-01'
+    tr=contracts[(contracts.published<cutoff)&(contracts.finish<cutoff)&(contracts.signed<cutoff)]
+    te=contracts[(contracts.published>=cutoff)&~contracts.proc.isin(tr.proc)]
+    pred=guard(fit(tr,te,0,False).merge(contracts,on=['id','proc']))
+    pred.to_csv(save/'Проверка по времени.csv',index=False)
+    res['later']=evaluate(pred);res['train']=len(tr)
+    res['group_error']={k:evaluate(v) for k,v in t.groupby('group')}
+    res['examples']=tg.loc[tg.id.isin([1168588,1157388,1163472,1160456,1165200,1167600]),['id','start','price','published','signed','baseline_rub','forest_rub']].to_dict('records')
+    def conv(val):return val.item()
+    (save/'Итог.json').write_text(json.dumps(res,ensure_ascii=False,indent=2,default=conv)+'\n')
+    print('Публичное предложение:',len(df),'с ценой договора:',len(contracts),'процедур с договором:',contracts.proc.nunique())
+if __name__=='__main__':
+    df,counts=load()
+    summarize()
